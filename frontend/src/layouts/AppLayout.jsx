@@ -29,6 +29,7 @@ const sections = [
       { label: "Projects", to: "/app/projects", icon: Gauge },
       { label: "Recording Tasks", to: "/app/tasks", icon: ListChecks },
       { label: "Live Recordings", to: "/app/record-single", icon: Mic },
+      { label: "Single Recordings", to: "/app/recordings-single", icon: Mic },
       { label: "Dual Sessions", to: "/app/dual-sessions", icon: Users },
       { label: "Scripts", to: "/app/scripts", icon: FileText }
     ]

@@ -21,7 +21,8 @@ export async function downloadTrack(url, fileName) {
     const audio = await context.decodeAudioData(await source.arrayBuffer());
     const channelCount = Math.min(2, audio.numberOfChannels);
     const channels = Array.from({ length: channelCount }, (_, channel) => audio.getChannelData(channel));
-    saveBlob(encodeWav(channels, audio.sampleRate), fileName);
+    const wavFileName = `${fileName.replace(/\.[^/.]+$/, "")}.wav`;
+    saveBlob(encodeWav(channels, audio.sampleRate), wavFileName);
   } finally {
     await context.close();
   }

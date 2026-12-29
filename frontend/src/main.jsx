@@ -21,6 +21,7 @@ import { RecordingDashboardPage } from "./pages/RecordingDashboardPage";
 import { ResetPasswordPage } from "./pages/ResetPasswordPage";
 import { ReportsPage } from "./pages/ReportsPage";
 import { ScriptsPage } from "./pages/ScriptsPage";
+import { SingleRecordingsPage } from "./pages/SingleRecordingsPage";
 import { ScriptRecordingPage } from "./pages/ScriptRecordingPage";
 import { TasksPage } from "./pages/TasksPage";
 import { UsersPage } from "./pages/UsersPage";
@@ -79,6 +80,7 @@ ReactDOM.createRoot(document.getElementById("root")).render(
           <Route path="scripts" element={<ScriptsPage />} />
           <Route path="tasks" element={<TasksPage />} />
           <Route path="record-single" element={<LiveRecordingsPage />} />
+          <Route path="recordings-single" element={<SingleRecordingsPage />} />
           <Route path="dual-sessions" element={<DualRecordingsPage />} />
           <Route path="qa" element={<QaPage />} />
           <Route path="vendors" element={<VendorsPage />} />

@@ -110,7 +110,7 @@ function ParticipantTrack({ label, track, downloading, onDownload }) {
   );
 }
 
-function DeleteConfirmationModal({ count, deleting, onCancel, onConfirm }) {
+function DeleteConfirmationModal({ count, all, deleting, onCancel, onConfirm }) {
   useEffect(() => {
     const handleKeyDown = (event) => {
       if (event.key === "Escape" && !deleting) onCancel();
@@ -127,16 +127,18 @@ function DeleteConfirmationModal({ count, deleting, onCancel, onConfirm }) {
             <AlertTriangle size={20} />
           </span>
           <div>
-            <h2 id="delete-recording-title" className="font-semibold text-ink">Are you sure you want to delete?</h2>
+            <h2 id="delete-recording-title" className="font-semibold text-ink">{all ? "Delete all recordings?" : "Are you sure you want to delete?"}</h2>
             <p className="mt-1 text-sm leading-6 text-muted">
-              {count === 1 ? "This recording" : `${count} selected recordings`} and associated audio will be permanently deleted.
+              {all
+                ? "All single and dual recordings, their Cloudflare audio files, and associated MongoDB recording data will be permanently deleted."
+                : `${count === 1 ? "This recording" : `${count} selected recordings`}, audio files, and associated MongoDB recording data will be permanently deleted.`}
             </p>
           </div>
         </div>
         <div className="flex justify-end gap-2 border-t border-line bg-slate-50 px-5 py-3">
           <Button type="button" variant="secondary" disabled={deleting} onClick={onCancel}>No</Button>
           <Button type="button" variant="danger" disabled={deleting} onClick={onConfirm}>
-            <Trash2 size={15} /> {deleting ? "Deleting..." : "Yes, Delete"}
+            <Trash2 size={15} /> {deleting ? "Deleting..." : all ? "Delete all" : "Yes, Delete"}
           </Button>
         </div>
       </section>
@@ -210,6 +212,7 @@ export function DualRecordingsPage() {
   const [downloading, setDownloading] = useState({});
   const [selectedIds, setSelectedIds] = useState([]);
   const [pendingDeleteIds, setPendingDeleteIds] = useState([]);
+  const [pendingDeleteAll, setPendingDeleteAll] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [downloadError, setDownloadError] = useState("");
   const deferredSearch = useDeferredValue(search);
@@ -278,17 +281,25 @@ export function DualRecordingsPage() {
   }
 
   async function confirmDelete() {
-    const ids = pendingDeleteIds;
-    if (!ids.length) return;
+    if (!pendingDeleteAll && !pendingDeleteIds.length) return;
     setDeleting(true);
     setDownloadError("");
     try {
-      await api(ids.length === 1 ? `/api/recordings-dual/${ids[0]}` : "/api/recordings-dual", {
-        method: "DELETE",
-        ...(ids.length > 1 ? { body: JSON.stringify({ ids }) } : {})
-      });
-      setSelectedIds((current) => current.filter((id) => !ids.includes(id)));
+      if (pendingDeleteAll) {
+        await api("/api/recordings", { method: "DELETE", body: JSON.stringify({ all: true }) });
+        setSelectedIds([]);
+        setPage(1);
+        setSearch("");
+      } else {
+        const ids = pendingDeleteIds;
+        await api(ids.length === 1 ? `/api/recordings/${ids[0]}` : "/api/recordings", {
+          method: "DELETE",
+          ...(ids.length > 1 ? { body: JSON.stringify({ ids }) } : {})
+        });
+        setSelectedIds((current) => current.filter((id) => !ids.includes(id)));
+      }
       setPendingDeleteIds([]);
+      setPendingDeleteAll(false);
       await recordings.reload();
     } catch (error) {
       setDownloadError(error instanceof Error ? error.message : "Unable to delete the recording.");
@@ -305,7 +316,14 @@ export function DualRecordingsPage() {
       <PageHeader
         eyebrow="Admin Review"
         title="Dual Recordings"
-        action={<Button variant="secondary" onClick={recordings.reload} disabled={recordings.loading}><RefreshCw className={recordings.loading ? "animate-spin" : ""} size={16} />Refresh</Button>}
+        action={(
+          <div className="flex flex-wrap gap-2">
+            <Button type="button" variant="danger" disabled={deleting} onClick={() => setPendingDeleteAll(true)}>
+              <Trash2 size={15} /> Delete all (Single + Dual)
+            </Button>
+            <Button variant="secondary" onClick={recordings.reload} disabled={recordings.loading}><RefreshCw className={recordings.loading ? "animate-spin" : ""} size={16} />Refresh</Button>
+          </div>
+        )}
       />
       {recordings.error && <ErrorState message={recordings.error} onRetry={recordings.reload} />}
       {downloadError && <ErrorState message={downloadError} />}
@@ -373,6 +391,14 @@ export function DualRecordingsPage() {
           count={pendingDeleteIds.length}
           deleting={deleting}
           onCancel={() => setPendingDeleteIds([])}
+          onConfirm={confirmDelete}
+        />
+      )}
+      {pendingDeleteAll && (
+        <DeleteConfirmationModal
+          all
+          deleting={deleting}
+          onCancel={() => setPendingDeleteAll(false)}
           onConfirm={confirmDelete}
         />
       )}

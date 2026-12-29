@@ -4,7 +4,7 @@ import { useNavigate, useParams } from "react-router-dom";
 import { Badge, Button, Card, ErrorState, PageHeader } from "../components/ui/primitives";
 import { useApiResource } from "../hooks/useApiResource";
 import { fetchBinary } from "../services/api";
-import { saveBlob } from "../utils/audioDownload";
+import { downloadTrack } from "../utils/audioDownload";
 
 function usePlayback(url) {
   const [state, setState] = useState({ source: "", loading: Boolean(url), error: "" });
@@ -57,19 +57,8 @@ function RecordingTrack({ recording, track }) {
     setError("");
     try {
       const downloadUrl = track.downloadUrl ?? track.playbackUrl;
-      if (/^https?:\/\//i.test(downloadUrl)) {
-        const link = document.createElement("a");
-        link.href = downloadUrl;
-        link.rel = "noopener";
-        document.body.appendChild(link);
-        link.click();
-        link.remove();
-        return;
-      }
-      const blob = await fetchBinary(downloadUrl);
-      const extension = mimeType.split("/")[1]?.split(";")[0] ?? "webm";
       const participant = track.participantLabel ? `-participant-${track.participantLabel}` : "";
-      saveBlob(blob, `${recording.recordingCode}${participant}.${extension}`);
+      await downloadTrack(downloadUrl, `${recording.recordingCode}${participant}.wav`);
     } catch (downloadError) {
       setError(downloadError instanceof Error ? downloadError.message : "Unable to download recording.");
     } finally {

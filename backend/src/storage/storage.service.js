@@ -38,6 +38,10 @@ export class S3StorageProvider {
             ChecksumSHA256: checksum
         }));
     }
+    async getObjectStream(fileKey, bucket = this.bucket) {
+        const response = await this.client.send(new GetObjectCommand({ Bucket: bucket, Key: fileKey }));
+        return response.Body;
+    }
     async getSignedPlaybackUrl(fileKey, bucket = this.bucket) { return getSignedUrl(this.client, new GetObjectCommand({ Bucket: bucket, Key: fileKey }), { expiresIn: 900 }); }
     async getSignedDownloadUrl(fileKey, bucket = this.bucket, fileName) {
         const safeFileName = fileName.replace(/[^a-zA-Z0-9._-]/g, "_");

@@ -1,6 +1,8 @@
 import crypto from "node:crypto";
+import { createReadStream } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import express, { Router } from "express";
 import { z } from "zod";
@@ -13,7 +15,7 @@ import { toObjectId } from "../core/mongo.js";
 import { assertSessionTransition, assertTaskTransition } from "../core/state-machines.js";
 import { recorderCanRecordSingleTask, recorderSupportsTask, taskRecordingMode } from "../core/task-access.js";
 import { validate } from "../core/validate.js";
-import { storageProvider } from "../storage/storage.service.js";
+import { S3StorageProvider, storageProvider } from "../storage/storage.service.js";
 function maskConfiguredValue(value) {
     return value ? `${"•".repeat(Math.max(0, value.length - 4))}${value.slice(-4)}` : "";
 }
@@ -159,7 +161,6 @@ async function recordingPayload(recording) {
 }
 async function recordingPlaybackPayload(recording) {
     const row = await recordingPayload(recording);
-    const storage = storageProvider();
     const tracks = await Promise.all(row.tracks.map(async (track) => {
         const media = track.mediaFileId;
         if (!media) return null;
@@ -171,13 +172,12 @@ async function recordingPlaybackPayload(recording) {
                 return null;
             }
         }
-        const extension = media.mimeType?.split("/")[1]?.split(";")[0] ?? "webm";
         const participant = track.participantLabel ? `-participant-${track.participantLabel}` : "";
-        const fileName = `${recording.recordingCode}${participant}.${extension}`;
+        const fileName = `${recording.recordingCode}${participant}.wav`;
         return {
             ...json(track),
-            playbackUrl: await storage.getSignedPlaybackUrl(media.fileKey, media.bucket),
-            downloadUrl: await storage.getSignedDownloadUrl(media.fileKey, media.bucket, fileName)
+            playbackUrl: `/api/uploads/${media.id}/source`,
+            downloadUrl: `/api/uploads/${media.id}/source?download=${encodeURIComponent(fileName)}`
         };
     }));
     row.tracks = tracks.filter(Boolean);
@@ -1375,6 +1375,36 @@ platformRoutes.put("/uploads/r2/:id", express.raw({ type: "*/*", limit: "500mb" 
     await provider.uploadObject(media.fileKey, media.bucket, req.body, media.mimeType, media.checksum);
     res.json({ ok: true });
 });
+platformRoutes.get("/uploads/:id/source", allowRoles("SUPER_ADMIN", "ADMIN", "VENDOR"), async (req, res) => {
+    const media = await MediaFile.findById(req.params.id).orFail();
+    if (media.uploadStatus !== "COMPLETED") throw new HttpError(404, "Audio file not found.", "MEDIA_NOT_FOUND");
+    if (req.user.role === "VENDOR") {
+        const actor = await User.findById(req.user.id).select("vendorId");
+        const vendorId = toObjectId(actor?.vendorId ?? req.user.vendorId);
+        const track = await RecordingTrack.findOne({ mediaFileId: media.id }).select("recordingId");
+        const recording = vendorId && track?.recordingId
+            ? await Recording.exists({ _id: track.recordingId, vendorId })
+            : null;
+        if (!recording) throw new HttpError(403, "You do not have access to this recording.", "FORBIDDEN");
+    }
+
+    res.type(media.mimeType);
+    res.set("Content-Disposition", "inline");
+    if (media.storageProvider === "local") {
+        const filePath = path.join(localUploads, path.basename(media.fileKey));
+        try {
+            await fs.access(filePath);
+        } catch {
+            throw new HttpError(404, "Audio file is no longer available.", "MEDIA_FILE_MISSING");
+        }
+        await pipeline(createReadStream(filePath), res);
+        return;
+    }
+    if (media.storageProvider !== "s3") throw new HttpError(400, "Unsupported recording storage provider.", "STORAGE_PROVIDER_INVALID");
+    const settings = await AppSetting.findOne({ key: "global" });
+    const provider = new S3StorageProvider({ bucket: media.bucket || settings?.r2Bucket });
+    await pipeline(await provider.getObjectStream(media.fileKey, media.bucket), res);
+});
 platformRoutes.get("/uploads/local/:fileKey", allowRoles("SUPER_ADMIN", "ADMIN", "VENDOR"), async (req, res, next) => {
     const media = await MediaFile.findOne({ fileKey: req.params.fileKey, uploadStatus: "COMPLETED" });
     if (!media) throw new HttpError(404, "Audio file not found.", "MEDIA_NOT_FOUND");
@@ -1545,20 +1575,42 @@ platformRoutes.get("/recordings-dual", allowRoles("SUPER_ADMIN", "ADMIN"), async
     const items = groupedRows.slice((safePage - 1) * pageSize, safePage * pageSize);
     res.json({ items, total, page: safePage, pageSize, totalPages: Math.max(1, Math.ceil(total / pageSize)) });
 });
+platformRoutes.get("/recordings-single", allowRoles("SUPER_ADMIN", "ADMIN"), async (req, res) => {
+    const page = Math.max(1, Number(req.query.page ?? 1));
+    const pageSize = Math.min(100, Math.max(1, Number(req.query.pageSize ?? 100)));
+    const where = { recordingType: "SINGLE" };
+    const total = await Recording.countDocuments(where);
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    const safePage = Math.min(page, totalPages);
+    const recordings = await Recording.find(where).populate("projectId").populate({ path: "taskId", populate: { path: "scriptId" } })
+        .sort({ createdAt: -1 }).skip((safePage - 1) * pageSize).limit(pageSize);
+    res.json({
+        items: await Promise.all(recordings.map(recordingPlaybackPayload)),
+        total,
+        page: safePage,
+        pageSize,
+        totalPages
+    });
+});
 async function deleteRecordingMedia(recordingIds) {
+    if (!recordingIds.length) return 0;
+    const recordings = await Recording.find({ _id: { $in: recordingIds } }).select("_id sessionId");
     const tracks = await RecordingTrack.find({ recordingId: { $in: recordingIds } }).populate("mediaFileId");
     const mediaFiles = [...new Map(tracks.filter((track) => track.mediaFileId).map((track) => [track.mediaFileId.id, track.mediaFileId])).values()];
-    const provider = storageProvider({ enabled: true });
-    await Promise.all(mediaFiles.map(async (media) => {
+    for (const media of mediaFiles) {
         const isLocal = media.storageProvider === "local" || media.fileKey.startsWith("local/");
         if (isLocal) {
             try { await fs.unlink(path.join(localUploads, path.basename(media.fileKey))); }
             catch (error) { if (error?.code !== "ENOENT") throw error; }
-            return;
+            continue;
         }
+        const provider = new S3StorageProvider({ bucket: media.bucket });
         if (typeof provider.deleteObject !== "function") throw new HttpError(501, "Cloud storage deletion is not configured.", "STORAGE_DELETE_UNAVAILABLE");
         await provider.deleteObject(media.fileKey, media.bucket || undefined);
-    }));
+    }
+    const sessionIds = [...new Set(recordings.map((recording) => recording.sessionId?.toString()).filter(Boolean))];
+    if (sessionIds.length) await RecordingSession.updateMany({ _id: { $in: sessionIds } }, { $unset: { "syncMetadata.recordingId": 1 } });
+    await QaReview.deleteMany({ recordingId: { $in: recordingIds } });
     await RecordingTrack.deleteMany({ recordingId: { $in: recordingIds } });
     await MediaFile.deleteMany({ _id: { $in: mediaFiles.map((media) => media._id) } });
     await Recording.deleteMany({ _id: { $in: recordingIds } });
@@ -1574,10 +1626,6 @@ async function deleteDualRecordingGroups(ids) {
     }).select("_id sessionId");
     const recordingIds = recordings.map((recording) => recording._id);
     await deleteRecordingMedia(recordingIds);
-
-    if (sessionIds.length) {
-        await RecordingSession.updateMany({ _id: { $in: sessionIds } }, { $unset: { "syncMetadata.recordingId": 1 } });
-    }
     return recordingIds.length;
 }
 platformRoutes.delete("/recordings-dual/:id", allowRoles("SUPER_ADMIN", "ADMIN"), async (req, res) => {
@@ -1589,6 +1637,32 @@ platformRoutes.delete("/recordings-dual", allowRoles("SUPER_ADMIN", "ADMIN"), as
     const ids = z.array(z.string()).min(1).max(100).parse(req.body.ids).map(toObjectId);
     const deleted = await deleteDualRecordingGroups(ids);
     await audit(req.user?.id, "DUAL_RECORDINGS_BULK_DELETED", "Recording", undefined, { deleted });
+    res.json({ deleted });
+});
+platformRoutes.delete("/recordings/:id", allowRoles("SUPER_ADMIN", "ADMIN"), async (req, res) => {
+    const recording = await Recording.findById(req.params.id).select("_id recordingType").orFail();
+    const deleted = recording.recordingType === "DUAL"
+        ? await deleteDualRecordingGroups([recording._id])
+        : await deleteRecordingMedia([recording._id]);
+    await audit(req.user.id, "RECORDING_DELETED", "Recording", recording.id, { deleted, recordingType: recording.recordingType });
+    res.json({ deleted });
+});
+platformRoutes.delete("/recordings", allowRoles("SUPER_ADMIN", "ADMIN"), async (req, res) => {
+    const input = req.body ?? {};
+    let recordings;
+    if (input.all === true) {
+        recordings = await Recording.find().select("_id recordingType");
+    } else {
+        const ids = z.array(z.string().min(12)).min(1).max(500).parse(input.ids).map(toObjectId);
+        recordings = await Recording.find({ _id: { $in: ids } }).select("_id recordingType");
+        if (recordings.length !== ids.length) throw new HttpError(404, "One or more recordings were not found.", "RECORDING_NOT_FOUND");
+    }
+    const dualIds = recordings.filter((recording) => recording.recordingType === "DUAL").map((recording) => recording._id);
+    const singleIds = recordings.filter((recording) => recording.recordingType !== "DUAL").map((recording) => recording._id);
+    const dualDeleted = dualIds.length ? await deleteDualRecordingGroups(dualIds) : 0;
+    const singleDeleted = singleIds.length ? await deleteRecordingMedia(singleIds) : 0;
+    const deleted = dualDeleted + singleDeleted;
+    await audit(req.user.id, input.all === true ? "ALL_RECORDINGS_DELETED" : "RECORDINGS_BULK_DELETED", "Recording", undefined, { deleted, all: input.all === true });
     res.json({ deleted });
 });
 platformRoutes.get("/recordings/:id", async (req, res) => {
