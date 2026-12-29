@@ -1,5 +1,5 @@
 const API_URL = import.meta.env.VITE_API_URL
-    ?? (import.meta.env.PROD ? "https://recordings-wz8u.onrender.com" : "");
+    ?? (import.meta.env.PROD ? "https://trt-recordings.onrender.com" : "");
 let accessToken = localStorage.getItem("trimurya.accessToken") ?? "";
 let refreshToken = localStorage.getItem("trimurya.refreshToken") ?? "";
 export function setAccessToken(token) {
