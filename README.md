@@ -54,6 +54,7 @@ For local development, keep `backend/.env` set to `MONGO_URI=mongodb://localhost
 ## Production Notes
 
 - Replace all `backend/.env` secrets before deployment.
+- Configure production values in the hosting provider's environment settings; a deployed `backend/.env` file is not required.
 - Use `STORAGE_PROVIDER=s3` with S3-compatible credentials for real media storage.
 - Serve media through expiring signed URLs only.
 - Put the backend behind TLS and set strict CORS origins.
