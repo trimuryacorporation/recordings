@@ -1,5 +1,7 @@
-const API_URL = import.meta.env.VITE_API_URL
-    ?? (import.meta.env.PROD ? "https://trt-recordings.onrender.com" : "");
+const sameOriginApiHosts = new Set(["trt.trimuryacorporation.in", "records.trimuryacorporation.in", "recordings-beige.vercel.app"]);
+const API_URL = sameOriginApiHosts.has(window.location.hostname)
+    ? ""
+    : import.meta.env.VITE_API_URL ?? (import.meta.env.PROD ? "https://trt-recordings.onrender.com" : "");
 let accessToken = localStorage.getItem("trimurya.accessToken") ?? "";
 let refreshToken = localStorage.getItem("trimurya.refreshToken") ?? "";
 export function setAccessToken(token) {
