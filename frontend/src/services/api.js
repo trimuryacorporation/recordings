@@ -70,11 +70,31 @@ export async function uploadBinary(path, blob, checksum) {
 export async function fetchBinary(path) {
     const external = path.startsWith("http://") || path.startsWith("https://");
     const url = external ? path : `${API_URL}${path}`;
-    const response = await fetch(url, {
+    const options = {
         headers: !external && accessToken ? { Authorization: `Bearer ${accessToken}` } : {},
-        credentials: "include"
-    });
-    if (!response.ok) throw new Error("Unable to download the audio file.");
+        credentials: external ? "omit" : "include"
+    };
+    let response = await fetch(url, options);
+    if (response.status === 401 && !external && refreshToken) {
+        const refreshed = await request("/api/auth/refresh", { method: "POST", body: JSON.stringify({ refreshToken }) });
+        if (refreshed.ok) {
+            const result = await refreshed.json();
+            setAccessToken(result.accessToken);
+            options.headers = { Authorization: `Bearer ${accessToken}` };
+            response = await fetch(url, options);
+        } else {
+            localStorage.removeItem("trimurya.accessToken");
+            localStorage.removeItem("trimurya.refreshToken");
+            localStorage.removeItem("trimurya.user");
+            accessToken = "";
+            refreshToken = "";
+            window.location.replace("/login");
+        }
+    }
+    if (!response.ok) {
+        const body = await response.json().catch(() => ({}));
+        throw new Error(body.message ?? "Unable to download the audio file.");
+    }
     return response.blob();
 }
 function recordLoginLocation() {

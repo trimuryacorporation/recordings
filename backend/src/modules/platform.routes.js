@@ -1527,6 +1527,31 @@ platformRoutes.get("/vendors/:vendorId/recorders/:userId/recordings", allowRoles
         totalPages: Math.max(1, Math.ceil(total / pageSize))
     });
 });
+platformRoutes.delete("/vendors/:vendorId/recorders/:userId/recordings", allowRoles("SUPER_ADMIN", "ADMIN"), async (req, res) => {
+    const { vendorId } = await visibleVendor(req, req.params.vendorId);
+    const userId = toObjectId(req.params.userId);
+    if (!userId) throw new HttpError(400, "Invalid recorder ID.", "INVALID_RECORDER_ID");
+    const user = await User.findOne({ _id: userId, vendorId, role: "RECORDER", deletedAt: { $exists: false } }).select("_id");
+    if (!user) throw new HttpError(404, "Recorder not found for this vendor.", "RECORDER_NOT_FOUND");
+
+    const input = req.body ?? {};
+    let recordings;
+    if (input.all === true) {
+        recordings = await Recording.find({ vendorId, userId }).select("_id recordingType");
+    } else {
+        const ids = [...new Set(z.array(z.string().min(12)).min(1).max(500).parse(input.ids))].map(toObjectId);
+        recordings = await Recording.find({ _id: { $in: ids }, vendorId, userId }).select("_id recordingType");
+        if (recordings.length !== ids.length) throw new HttpError(404, "One or more recordings were not found for this recorder.", "RECORDING_NOT_FOUND");
+    }
+
+    const dualIds = recordings.filter((recording) => recording.recordingType === "DUAL").map((recording) => recording._id);
+    const singleIds = recordings.filter((recording) => recording.recordingType !== "DUAL").map((recording) => recording._id);
+    const dualDeleted = dualIds.length ? await deleteDualRecordingGroups(dualIds) : 0;
+    const singleDeleted = singleIds.length ? await deleteRecordingMedia(singleIds) : 0;
+    const deleted = dualDeleted + singleDeleted;
+    await audit(req.user.id, input.all === true ? "RECORDER_RECORDINGS_DELETED" : "RECORDER_RECORDINGS_BULK_DELETED", "Recording", undefined, { deleted, vendorId: String(vendorId), userId: String(userId), all: input.all === true });
+    res.json({ deleted });
+});
 platformRoutes.get("/recordings-dual", allowRoles("SUPER_ADMIN", "ADMIN"), async (_req, res) => {
     const req = _req;
     const page = Math.max(1, Number(req.query.page ?? 1));
