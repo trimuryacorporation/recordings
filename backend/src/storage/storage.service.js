@@ -8,6 +8,7 @@ export class LocalStorageProvider {
         return { fileKey, bucket: "local-development", provider: "local", uploadUrl: `/api/uploads/local/${encodeURIComponent(fileKey)}` };
     }
     async getSignedPlaybackUrl(fileKey) { return `/api/uploads/local/${encodeURIComponent(fileKey)}`; }
+    async getSignedDownloadUrl(fileKey, _bucket, fileName) { return `/api/uploads/local/${encodeURIComponent(fileKey)}?download=${encodeURIComponent(fileName)}`; }
 }
 
 export class S3StorageProvider {
@@ -29,6 +30,14 @@ export class S3StorageProvider {
         return { fileKey, bucket: this.bucket, provider: "s3", uploadUrl };
     }
     async getSignedPlaybackUrl(fileKey, bucket = this.bucket) { return getSignedUrl(this.client, new GetObjectCommand({ Bucket: bucket, Key: fileKey }), { expiresIn: 900 }); }
+    async getSignedDownloadUrl(fileKey, bucket = this.bucket, fileName) {
+        const safeFileName = fileName.replace(/[^a-zA-Z0-9._-]/g, "_");
+        return getSignedUrl(this.client, new GetObjectCommand({
+            Bucket: bucket,
+            Key: fileKey,
+            ResponseContentDisposition: `attachment; filename="${safeFileName}"`
+        }), { expiresIn: 900 });
+    }
     async deleteObject(fileKey, bucket = this.bucket) { await this.client.send(new DeleteObjectCommand({ Bucket: bucket, Key: fileKey })); }
 }
 

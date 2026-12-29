@@ -11,6 +11,7 @@ import { languageCatalog } from "../core/languages.js";
 import { AppSetting, AuditLog, Client, Invitation, Invoice, ManualRecording, MediaFile, Notification, Project, QaReview, Recording, RecordingSession, RecordingTask, RecordingTrack, Script, ScriptVersion, User, Vendor, VendorPayment } from "../core/models.js";
 import { toObjectId } from "../core/mongo.js";
 import { assertSessionTransition, assertTaskTransition } from "../core/state-machines.js";
+import { recorderCanRecordSingleTask, recorderSupportsTask, taskRecordingMode } from "../core/task-access.js";
 import { validate } from "../core/validate.js";
 import { storageProvider } from "../storage/storage.service.js";
 function maskConfiguredValue(value) {
@@ -127,6 +128,7 @@ async function projectPayload(project) {
 }
 async function taskPayload(task) {
     const row = json(task);
+    row.recordingMode = taskRecordingMode(task);
     row.project = task.projectId ? json(task.projectId) : undefined;
     row.script = task.scriptId ? json(task.scriptId) : undefined;
     row.vendor = task.vendorId ? json(task.vendorId) : undefined;
@@ -154,6 +156,44 @@ async function recordingPayload(recording) {
     row.tracks = await RecordingTrack.find({ recordingId: recording.id }).populate("mediaFileId").sort({ createdAt: -1 });
     row.qaReviews = await QaReview.find({ recordingId: recording.id }).sort({ createdAt: -1 });
     return row;
+}
+async function recordingPlaybackPayload(recording) {
+    const row = await recordingPayload(recording);
+    const storage = storageProvider();
+    const tracks = await Promise.all(row.tracks.map(async (track) => {
+        const media = track.mediaFileId;
+        if (!media) return null;
+        const isLocal = media.storageProvider === "local" || media.fileKey.startsWith("local/");
+        if (isLocal) {
+            try {
+                await fs.access(path.join(localUploads, path.basename(media.fileKey)));
+            } catch {
+                return null;
+            }
+        }
+        const extension = media.mimeType?.split("/")[1]?.split(";")[0] ?? "webm";
+        const participant = track.participantLabel ? `-participant-${track.participantLabel}` : "";
+        const fileName = `${recording.recordingCode}${participant}.${extension}`;
+        return {
+            ...json(track),
+            playbackUrl: await storage.getSignedPlaybackUrl(media.fileKey, media.bucket),
+            downloadUrl: await storage.getSignedDownloadUrl(media.fileKey, media.bucket, fileName)
+        };
+    }));
+    row.tracks = tracks.filter(Boolean);
+    return row;
+}
+async function visibleVendor(req, vendorIdValue) {
+    const vendorId = toObjectId(vendorIdValue);
+    if (!vendorId) throw new HttpError(400, "Invalid vendor ID.", "INVALID_VENDOR_ID");
+    if (req.user.role === "VENDOR") {
+        const actor = await User.findById(req.user.id).select("vendorId");
+        if (String(actor?.vendorId ?? req.user.vendorId) !== String(vendorId))
+            throw new HttpError(403, "You can only view your own vendor account.", "FORBIDDEN");
+    }
+    const vendor = await Vendor.findById(vendorId);
+    if (!vendor) throw new HttpError(404, "Vendor not found.", "VENDOR_NOT_FOUND");
+    return { vendor, vendorId };
 }
 platformRoutes.get("/dashboard", async (_req, res) => {
     const isVendor = _req.user.role === "VENDOR";
@@ -221,6 +261,31 @@ platformRoutes.get("/vendors", async (req, res) => {
     };
     const vendors = await Vendor.find(where).sort({ companyName: 1 });
     res.json(await Promise.all(vendors.map(async (vendor) => ({ ...json(vendor), _count: { users: await User.countDocuments({ vendorId: vendor.id }), projects: await Project.countDocuments({ vendorId: vendor.id }), tasks: await RecordingTask.countDocuments({ vendorId: vendor.id }) } }))));
+});
+platformRoutes.get("/vendors/:vendorId/recorders", allowRoles("SUPER_ADMIN", "ADMIN", "VENDOR"), async (req, res) => {
+    const { vendor, vendorId } = await visibleVendor(req, req.params.vendorId);
+    const page = Math.max(1, Number(req.query.page ?? 1));
+    const pageSize = Math.min(100, Math.max(1, Number(req.query.pageSize ?? 100)));
+    const where = { vendorId, role: "RECORDER", deletedAt: { $exists: false } };
+    const [users, totalUsers] = await Promise.all([
+        User.find(where).select(publicUser).sort({ name: 1 }).skip((page - 1) * pageSize).limit(pageSize),
+        User.countDocuments(where)
+    ]);
+    const recordingCounts = users.length
+        ? await Recording.aggregate([
+            { $match: { vendorId, userId: { $in: users.map((user) => user._id) } } },
+            { $group: { _id: "$userId", total: { $sum: 1 } } }
+        ])
+        : [];
+    const countsByUser = new Map(recordingCounts.map((row) => [String(row._id), row.total]));
+    res.json({
+        vendor: json(vendor),
+        users: users.map((user) => ({ ...json(user), _count: { recordings: countsByUser.get(user.id) ?? 0 } })),
+        totalUsers,
+        page,
+        pageSize,
+        totalPages: Math.max(1, Math.ceil(totalUsers / pageSize))
+    });
 });
 platformRoutes.post("/vendors", allowRoles("SUPER_ADMIN", "ADMIN"), async (req, res) => {
     const input = vendorInputSchema.parse(req.body);
@@ -726,7 +791,8 @@ platformRoutes.get("/tasks/search", async (req, res) => {
 });
 platformRoutes.get("/tasks/:id", async (req, res) => {
     const actor = req.user.role === "VENDOR" ? await User.findById(req.user.id).select("vendorId") : null;
-    const vendorId = actor?.vendorId ?? req.user.vendorId;
+    const recorder = req.user.role === "RECORDER" ? await User.findById(req.user.id).select("vendorId") : null;
+    const vendorId = actor?.vendorId ?? recorder?.vendorId ?? req.user.vendorId;
     const task = await RecordingTask.findOne({
         _id: req.params.id,
         deletedAt: { $exists: false },
@@ -736,7 +802,8 @@ platformRoutes.get("/tasks/:id", async (req, res) => {
         ] } : {}),
         ...(req.user.role === "RECORDER" ? { $or: [
             { participantAId: toObjectId(req.user.id) },
-            { participantBId: toObjectId(req.user.id) }
+            { participantBId: toObjectId(req.user.id) },
+            ...(vendorId ? [{ vendorId: toObjectId(vendorId), recordingType: "SINGLE" }] : [])
         ] } : {})
     })
         .populate("projectId")
@@ -747,27 +814,80 @@ platformRoutes.get("/tasks/:id", async (req, res) => {
         .orFail();
     res.json(await taskPayload(task));
 });
+platformRoutes.post("/tasks/claim-by-code", allowRoles("RECORDER"), validate(z.object({
+    body: z.object({ taskCode: z.string().trim().min(1).max(64) })
+})), async (req, res) => {
+    const recorder = await User.findById(req.user.id).orFail();
+    if (recorder.status !== "ACTIVE")
+        throw new HttpError(403, "This recorder account is inactive.", "RECORDER_INACTIVE");
+    const task = await RecordingTask.findOne({
+        taskCode: req.body.taskCode.toUpperCase(),
+        deletedAt: { $exists: false }
+    });
+    if (!task)
+        throw new HttpError(404, "Task code was not found.", "TASK_CODE_NOT_FOUND");
+    if (!recorderSupportsTask(recorder, task))
+        throw new HttpError(403, "This task does not match your recording mode or platform.", "TASK_CATEGORY_MISMATCH");
+    if (task.recordingType === "SINGLE") {
+        if (!recorderCanRecordSingleTask(recorder, task))
+            throw new HttpError(403, "This task is not assigned to your vendor account.", "TASK_VENDOR_MISMATCH");
+        await audit(recorder.id, "TASK_OPENED_BY_CODE", "RecordingTask", task.id);
+        return res.json(await taskPayload(await task.populate("projectId scriptId vendorId participantAId participantBId")));
+    }
+    if (task.participantAId) {
+        if (String(task.participantAId) !== String(recorder.id))
+            throw new HttpError(403, "This task is assigned to another recorder.", "TASK_ASSIGNED_TO_ANOTHER_RECORDER");
+        if (!["ASSIGNED", "RECORDING"].includes(task.status))
+            throw new HttpError(409, "This task is no longer available for recording.", "TASK_NOT_RECORDABLE");
+        return res.json(await taskPayload(await task.populate("projectId scriptId vendorId participantAId participantBId")));
+    }
+    if (task.status !== "UNASSIGNED")
+        throw new HttpError(409, "This task is no longer available for assignment.", "TASK_NOT_ASSIGNABLE");
+    if (!task.vendorId || String(task.vendorId) !== String(recorder.vendorId))
+        throw new HttpError(403, "This task is not assigned to your vendor account.", "TASK_VENDOR_MISMATCH");
+    assertTaskTransition(task.status, "ASSIGNED");
+    const claimedTask = await RecordingTask.findOneAndUpdate(
+        { _id: task.id, status: "UNASSIGNED", participantAId: null },
+        { participantAId: recorder.id, status: "ASSIGNED" },
+        { new: true }
+    ).populate("projectId scriptId vendorId participantAId participantBId");
+    if (!claimedTask)
+        throw new HttpError(409, "Another recorder claimed this task first.", "TASK_ALREADY_CLAIMED");
+    await audit(recorder.id, "TASK_CLAIMED_BY_CODE", "RecordingTask", claimedTask.id);
+    res.json(await taskPayload(claimedTask));
+});
 platformRoutes.post("/tasks", allowRoles("SUPER_ADMIN", "ADMIN", "VENDOR"), async (req, res) => {
     const projectId = toObjectId(req.body.projectId);
-    const scriptId = toObjectId(req.body.scriptId);
+    const recordingMode = req.body.recordingMode ?? "SCRIPTED";
+    if (!["SCRIPTED", "NON_SCRIPTED"].includes(recordingMode))
+        throw new HttpError(422, "Select a valid recording mode.", "INVALID_RECORDING_MODE");
+    const scriptId = recordingMode === "SCRIPTED" ? toObjectId(req.body.scriptId) : null;
     const actor = req.user.role === "VENDOR" ? await User.findById(req.user.id).select("vendorId") : null;
     const vendorId = actor?.vendorId ?? req.user.vendorId;
     if (req.user.role === "VENDOR" && !vendorId) throw new HttpError(409, "Your vendor account is not linked. Please contact the administrator.", "VENDOR_NOT_LINKED");
-    const [project, script] = await Promise.all([Project.findById(projectId).orFail(), Script.findById(scriptId).orFail()]);
-    const unassigned = await RecordingTask.findOne({ scriptId, status: "UNASSIGNED", deletedAt: { $exists: false } });
-    if (req.user.role === "VENDOR" && String(project.vendorId) !== String(vendorId) && !unassigned) throw new HttpError(403, "This script is no longer available for assignment.", "FORBIDDEN");
-    if (project.recordingType !== req.body.recordingType || script.recordingType !== req.body.recordingType || String(script.projectId) !== String(projectId))
+    const project = await Project.findById(projectId).orFail();
+    const script = scriptId ? await Script.findById(scriptId).orFail() : null;
+    const unassigned = scriptId ? await RecordingTask.findOne({ scriptId, status: "UNASSIGNED", deletedAt: { $exists: false } }) : null;
+    if (req.user.role === "VENDOR" && String(project.vendorId) !== String(vendorId) && (!unassigned || !scriptId)) throw new HttpError(403, "This project is not available for assignment.", "FORBIDDEN");
+    if (project.recordingType !== req.body.recordingType || (script && (script.recordingType !== req.body.recordingType || String(script.projectId) !== String(projectId))))
         throw new HttpError(422, "Project, script, and task recording types must match.", "RECORDING_TYPE_MISMATCH");
+    if (recordingMode === "SCRIPTED" && !script)
+        throw new HttpError(422, "Select a script for scripted tasks.", "SCRIPT_REQUIRED");
     const assignedVendorId = req.user.role === "VENDOR" ? vendorId : req.body.vendorId;
-    if (!req.body.participantAId && (!assignedVendorId || req.user.role === "VENDOR"))
+    if (recordingMode === "NON_SCRIPTED" && !assignedVendorId)
+        throw new HttpError(422, "Select a vendor for non-scripted tasks.", "VENDOR_REQUIRED");
+    if (!req.body.participantAId && (!assignedVendorId || req.user.role === "VENDOR") && recordingMode !== "NON_SCRIPTED")
         throw new HttpError(422, "Select a vendor or Participant A.", "ASSIGNMENT_TARGET_REQUIRED");
     const participant = req.body.participantAId ? await User.findById(req.body.participantAId).orFail() : null;
+    if (participant && !recorderSupportsTask(participant, { recordingMode, scriptId, recordingType: req.body.recordingType }))
+        throw new HttpError(422, "The selected recorder's mode or platform does not match this task.", "RECORDER_MODE_MISMATCH");
     const ownsParticipant = participant && (String(participant.vendorId) === String(vendorId) || String(participant.createdById) === String(req.user.id));
-    if (req.user.role === "VENDOR" && (!participant || participant.role !== "RECORDER" || !ownsParticipant)) throw new HttpError(403, "Select a recorder under your vendor account.", "FORBIDDEN");
+    if (req.user.role === "VENDOR" && participant && (participant.role !== "RECORDER" || !ownsParticipant)) throw new HttpError(403, "Select a recorder under your vendor account.", "FORBIDDEN");
     const assignment = {
         ...req.body,
         projectId,
-        scriptId,
+        scriptId: scriptId ?? undefined,
+        recordingMode,
         vendorId: toObjectId(assignedVendorId),
         participantAId: toObjectId(req.body.participantAId),
         participantBId: null,
@@ -796,6 +916,8 @@ platformRoutes.post("/tasks/bulk", allowRoles("SUPER_ADMIN", "ADMIN", "VENDOR"),
         const assignedVendorId = req.user.role === "VENDOR" ? req.user.vendorId : req.body.vendorId;
         const participant = req.body.participantAId ? await User.findById(req.body.participantAId).orFail() : null;
         if ((!participant && (!assignedVendorId || req.user.role === "VENDOR")) || (req.user.role === "VENDOR" && (participant.role !== "RECORDER" || String(participant.vendorId) !== String(req.user.vendorId)))) throw new HttpError(403, "Select a recorder under your vendor account.", "FORBIDDEN");
+        if (participant && !recorderSupportsTask(participant, { recordingMode: "SCRIPTED", recordingType: req.body.recordingType }))
+            throw new HttpError(422, "The selected recorder's platform does not match these tasks.", "RECORDER_MODE_MISMATCH");
         if (project.recordingType !== req.body.recordingType)
             throw new HttpError(422, "Project and task recording types must match.", "RECORDING_TYPE_MISMATCH");
         const scripts = await Script.find({ projectId, recordingType: req.body.recordingType, status: "ACTIVE", deletedAt: { $exists: false } }).select("_id");
@@ -805,7 +927,7 @@ platformRoutes.post("/tasks/bulk", allowRoles("SUPER_ADMIN", "ADMIN", "VENDOR"),
             const existing = await RecordingTask.findOne({ scriptId: script.id, deletedAt: { $exists: false } }).sort({ createdAt: -1 });
             if (existing && !["UNASSIGNED", "ASSIGNED"].includes(existing.status))
                 continue;
-            const values = { projectId, scriptId: script.id, recordingType: req.body.recordingType, vendorId: toObjectId(assignedVendorId), participantAId, participantBId: null, status: participant ? "ASSIGNED" : "UNASSIGNED" };
+            const values = { projectId, scriptId: script.id, recordingMode: "SCRIPTED", recordingType: req.body.recordingType, vendorId: toObjectId(assignedVendorId), participantAId, participantBId: null, status: participant ? "ASSIGNED" : "UNASSIGNED" };
             if (existing)
                 await RecordingTask.findByIdAndUpdate(existing.id, values);
             else
@@ -839,6 +961,11 @@ platformRoutes.patch("/tasks/assign-selection", allowRoles("SUPER_ADMIN", "ADMIN
         const participant = await User.findById(req.body.participantAId).orFail();
         if (participant.role !== "RECORDER" || String(participant.vendorId) !== String(vendorId)) throw new HttpError(403, "Select a recorder under your vendor account.", "FORBIDDEN");
     }
+    if (req.body.participantAId) {
+        const participant = await User.findById(req.body.participantAId).orFail();
+        if (eligible.some((task) => !recorderSupportsTask(participant, task)))
+            throw new HttpError(422, "The selected recorder's mode or platform does not match every selected task.", "RECORDER_MODE_MISMATCH");
+    }
         vendorId: req.user.role === "VENDOR" ? toObjectId(vendorId) : toObjectId(req.body.vendorId),
     await Promise.all(eligible.map((task) => RecordingTask.findByIdAndUpdate(task.id, {
         participantAId: toObjectId(req.body.participantAId),
@@ -854,6 +981,8 @@ platformRoutes.patch("/tasks/:id", allowRoles("SUPER_ADMIN", "ADMIN", "VENDOR"),
     if (req.user.role === "VENDOR" && String(current.vendorId) !== String(req.user.vendorId) && !vendorCanClaim) throw new HttpError(403, "This task is not available to your vendor account.", "FORBIDDEN");
     const participant = req.body.participantAId ? await User.findById(req.body.participantAId).orFail() : null;
     if (req.user.role === "VENDOR" && participant && (participant.role !== "RECORDER" || String(participant.vendorId) !== String(req.user.vendorId))) throw new HttpError(403, "Select a recorder under your vendor account.", "FORBIDDEN");
+    if (participant && !recorderSupportsTask(participant, current))
+        throw new HttpError(422, "The selected recorder's mode or platform does not match this task.", "RECORDER_MODE_MISMATCH");
     if (!["UNASSIGNED", "ASSIGNED"].includes(current.status))
         throw new HttpError(422, "Only unassigned or assigned tasks can be edited.", "TASK_NOT_EDITABLE");
     const updates = {
@@ -885,11 +1014,14 @@ platformRoutes.delete("/tasks/:id", allowRoles("SUPER_ADMIN", "ADMIN"), async (r
 });
 platformRoutes.post("/tasks/:id/assign", allowRoles("SUPER_ADMIN", "ADMIN", "VENDOR"), async (req, res) => {
     const current = await RecordingTask.findOne({ _id: req.params.id, deletedAt: { $exists: false } }).orFail();
+    const participant = req.body.participantAId ? await User.findById(req.body.participantAId).orFail() : null;
+    if (participant && !recorderSupportsTask(participant, current))
+        throw new HttpError(422, "The selected recorder's mode or platform does not match this task.", "RECORDER_MODE_MISMATCH");
     const currentStatus = current.status;
     const nextStatus = currentStatus === "UNASSIGNED" ? "ASSIGNED" : currentStatus;
     if (nextStatus !== currentStatus)
         assertTaskTransition(currentStatus, nextStatus);
-    const task = await RecordingTask.findByIdAndUpdate(current.id, { ...req.body, status: nextStatus }, { new: true }).orFail();
+    const task = await RecordingTask.findByIdAndUpdate(current.id, { ...req.body, recordingMode: current.recordingMode ?? (current.scriptId ? "SCRIPTED" : "NON_SCRIPTED"), status: nextStatus }, { new: true }).orFail();
     await audit(req.user?.id, "TASK_ASSIGNED", "RecordingTask", task.id);
     res.json(task);
 });
@@ -1230,29 +1362,55 @@ platformRoutes.put("/uploads/local/:fileKey", express.raw({ type: "*/*", limit: 
     await fs.writeFile(path.join(localUploads, path.basename(media.fileKey)), req.body);
     res.json({ ok: true });
 });
-platformRoutes.get("/uploads/local/:fileKey", allowRoles("SUPER_ADMIN", "ADMIN"), async (req, res) => {
+platformRoutes.get("/uploads/local/:fileKey", allowRoles("SUPER_ADMIN", "ADMIN", "VENDOR"), async (req, res, next) => {
     const media = await MediaFile.findOne({ fileKey: req.params.fileKey, uploadStatus: "COMPLETED" });
     if (!media) throw new HttpError(404, "Audio file not found.", "MEDIA_NOT_FOUND");
+    if (req.user.role === "VENDOR") {
+        const actor = await User.findById(req.user.id).select("vendorId");
+        const vendorId = toObjectId(actor?.vendorId ?? req.user.vendorId);
+        const track = await RecordingTrack.findOne({ mediaFileId: media.id }).select("recordingId");
+        const recording = vendorId && track?.recordingId
+            ? await Recording.exists({ _id: track.recordingId, vendorId })
+            : null;
+        if (!recording) throw new HttpError(403, "You do not have access to this recording.", "FORBIDDEN");
+    }
     const filePath = path.join(localUploads, path.basename(media.fileKey));
     try {
         await fs.access(filePath);
     } catch {
         throw new HttpError(404, "Audio file is no longer available.", "MEDIA_FILE_MISSING");
     }
+    if (typeof req.query.download === "string") {
+        const fileName = req.query.download.replace(/[^a-zA-Z0-9._-]/g, "_");
+        return res.download(filePath, fileName, (error) => { if (error) next(error); });
+    }
     res.type(media.mimeType).sendFile(filePath);
 });
 platformRoutes.post("/uploads/:id/complete", async (req, res) => {
     if (req.body.manual === true && req.user.recordingMode !== "NON_SCRIPTED")
         throw new HttpError(403, "This account is not enabled for non-script recording.", "FORBIDDEN");
+    let task;
+    if (req.body.taskId && (req.body.manual === true || !req.body.sessionId)) {
+        task = await RecordingTask.findById(req.body.taskId).orFail();
+        const recorder = req.user.role === "RECORDER" ? await User.findById(req.user.id).select("role status platformType recordingMode vendorId") : null;
+        const validSingleTask = taskRecordingMode(task) === (req.body.manual === true ? "NON_SCRIPTED" : "SCRIPTED")
+            && Boolean(recorder && recorderCanRecordSingleTask(recorder, task));
+        if (!validSingleTask)
+            throw new HttpError(403, "This task is not available to your recorder account.", "TASK_NOT_ASSIGNED");
+    }
     const media = await MediaFile.findByIdAndUpdate(req.params.id, { uploadStatus: "COMPLETED", durationSeconds: req.body.durationSeconds }, { new: true }).orFail();
     let recordingId = req.body.recordingId;
     let manualRecordingId;
-    if (req.body.manual === true) {
+    if (req.body.manual === true && !task) {
         const manualRecording = await ManualRecording.create({ userId: req.user.id, mediaFileId: media.id, duration: req.body.durationSeconds, kind: req.body.kind ?? "audio" });
         manualRecordingId = manualRecording.id;
     }
-    if (!recordingId && req.body.taskId) {
-        const task = await RecordingTask.findById(req.body.taskId).orFail();
+    if (!recordingId && task) {
+        const recording = await Recording.create({ recordingCode: `REC-${crypto.randomUUID().slice(0, 8).toUpperCase()}`, projectId: task.projectId, taskId: task.id, userId: req.user.id, vendorId: task.vendorId, recordingType: task.recordingType, duration: req.body.durationSeconds, qaStatus: "QA_PENDING", uploadedAt: new Date() });
+        recordingId = recording.id;
+        await RecordingTask.findByIdAndUpdate(task.id, { status: "QA_PENDING" });
+    } else if (!recordingId && req.body.taskId) {
+        task = await RecordingTask.findById(req.body.taskId).orFail();
         const sessionId = toObjectId(req.body.sessionId);
         const session = await RecordingSession.findById(sessionId).orFail();
         let recording = session.syncMetadata?.recordingId
@@ -1288,6 +1446,8 @@ platformRoutes.post("/uploads/:id/complete", async (req, res) => {
     }
     if (req.body.sessionId) {
         await RecordingTrack.create({ recordingId: toObjectId(recordingId), sessionId: toObjectId(req.body.sessionId), participantLabel: req.body.participantLabel ?? "A", kind: req.body.kind ?? "audio", mediaFileId: media.id, timestamps: req.body.timestamps ?? {}, deviceMetadata: req.body.deviceMetadata ?? {} });
+    } else if (task && recordingId) {
+        await RecordingTrack.create({ recordingId: toObjectId(recordingId), participantLabel: "A", kind: req.body.kind ?? "audio", mediaFileId: media.id, timestamps: req.body.timestamps ?? {}, deviceMetadata: req.body.deviceMetadata ?? {} });
     }
     await audit(req.user?.id, "RECORDING_UPLOADED", "MediaFile", media.id);
     res.json({ ...json(media), recordingId, manualRecordingId });
@@ -1296,6 +1456,33 @@ platformRoutes.get("/recordings", async (req, res) => {
     const { skip, limit } = pageArgs(req.query);
     const recordings = await Recording.find().populate("projectId").populate("taskId").sort({ createdAt: -1 }).skip(skip).limit(limit);
     res.json(await Promise.all(recordings.map(recordingPayload)));
+});
+platformRoutes.get("/vendors/:vendorId/recorders/:userId/recordings", allowRoles("SUPER_ADMIN", "ADMIN", "VENDOR"), async (req, res) => {
+    const { vendorId } = await visibleVendor(req, req.params.vendorId);
+    const userId = toObjectId(req.params.userId);
+    if (!userId) throw new HttpError(400, "Invalid recorder ID.", "INVALID_RECORDER_ID");
+    const user = await User.findOne({ _id: userId, vendorId, role: "RECORDER", deletedAt: { $exists: false } }).select(publicUser);
+    if (!user) throw new HttpError(404, "Recorder not found for this vendor.", "RECORDER_NOT_FOUND");
+    const page = Math.max(1, Number(req.query.page ?? 1));
+    const pageSize = Math.min(100, Math.max(1, Number(req.query.pageSize ?? 100)));
+    const where = { vendorId, userId };
+    const [recordings, total] = await Promise.all([
+        Recording.find(where)
+            .populate("projectId")
+            .populate({ path: "taskId", populate: { path: "scriptId" } })
+            .sort({ uploadedAt: -1, createdAt: -1 })
+            .skip((page - 1) * pageSize)
+            .limit(pageSize),
+        Recording.countDocuments(where)
+    ]);
+    res.json({
+        user: json(user),
+        recordings: await Promise.all(recordings.map(recordingPlaybackPayload)),
+        page,
+        pageSize,
+        total,
+        totalPages: Math.max(1, Math.ceil(total / pageSize))
+    });
 });
 platformRoutes.get("/recordings-dual", allowRoles("SUPER_ADMIN", "ADMIN"), async (_req, res) => {
     const req = _req;
@@ -1325,23 +1512,7 @@ platformRoutes.get("/recordings-dual", allowRoles("SUPER_ADMIN", "ADMIN"), async
     }
     const where = { recordingType: "DUAL", ...(searchFilters.length ? { $or: searchFilters } : {}) };
     const recordings = await Recording.find(where).populate("projectId").populate({ path: "taskId", populate: { path: "scriptId" } }).sort({ createdAt: -1 });
-    const rows = await Promise.all(recordings.map(async (recording) => {
-        const row = await recordingPayload(recording);
-        const availableTracks = await Promise.all(row.tracks.map(async (track) => {
-            if (!track.mediaFileId) return null;
-            const isLocal = track.mediaFileId.storageProvider === "local" || track.mediaFileId.fileKey.startsWith("local/");
-            if (isLocal) {
-                try {
-                    await fs.access(path.join(localUploads, path.basename(track.mediaFileId.fileKey)));
-                } catch {
-                    return null;
-                }
-            }
-            return { ...json(track), playbackUrl: await storageProvider().getSignedPlaybackUrl(track.mediaFileId.fileKey, track.mediaFileId.bucket) };
-        }));
-        row.tracks = availableTracks.filter(Boolean);
-        return row;
-    }));
+    const rows = await Promise.all(recordings.map(recordingPlaybackPayload));
     const groupedRows = [];
     const rowsBySession = new Map();
     for (const row of rows) {

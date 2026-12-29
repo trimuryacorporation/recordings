@@ -10,6 +10,7 @@ import { api, currentUser } from "../services/api";
 const emptyForm = {
   projectId: "",
   scriptId: "",
+  recordingMode: "SCRIPTED",
   recordingType: "SINGLE",
   vendorId: "",
   participantAId: "",
@@ -152,12 +153,14 @@ export function TasksPage() {
         method: "POST",
         body: JSON.stringify({
           ...form,
-          scriptId: assignmentMode === "SINGLE" ? form.scriptId : undefined,
+          scriptId: assignmentMode === "SINGLE" && form.recordingMode === "SCRIPTED" ? form.scriptId : undefined,
+          recordingMode: assignmentMode === "SINGLE" ? form.recordingMode : "SCRIPTED",
           vendorId: form.vendorId || undefined,
+          participantAId: assignmentMode === "SINGLE" && form.recordingMode === "NON_SCRIPTED" ? undefined : form.participantAId || undefined,
           participantBId: undefined,
         })
       });
-      setResult(assignmentMode === "BULK" ? `${response.created} tasks assigned, ${response.skipped} duplicates skipped.` : `Task assigned: ${response.taskCode}`);
+      setResult(assignmentMode === "BULK" ? `${response.created} tasks assigned, ${response.skipped} duplicates skipped.` : form.recordingMode === "NON_SCRIPTED" ? `Non-scripted task created: ${response.taskCode}` : `Task assigned: ${response.taskCode}`);
       setForm(emptyForm);
       await tasks.reload();
     } catch (err) {
@@ -171,6 +174,14 @@ export function TasksPage() {
   const matchingProjects = projects.data.filter((project) => project.recordingType === form.recordingType);
   const matchingScripts = scripts.data.filter((script) => script.recordingType === form.recordingType && (!form.projectId || script.project?.id === form.projectId || script.projectId?.id === form.projectId));
   const recorders = users.data.filter((user) => user.role === "RECORDER" && user.status === "ACTIVE");
+  const formRecorders = recorders.filter((user) =>
+    (user.recordingMode ?? "SCRIPTED") === (assignmentMode === "BULK" ? "SCRIPTED" : form.recordingMode)
+    && (form.recordingType === "DUAL" ? user.platformType === "DUAL_RECORDING" : ["SINGLE_RECORDING", "SCRIPT_RECORDING"].includes(user.platformType ?? "SCRIPT_RECORDING"))
+  );
+  const editRecorders = recorders.filter((user) =>
+    (user.recordingMode ?? "SCRIPTED") === (editingTask?.recordingMode ?? (editingTask?.script ? "SCRIPTED" : "NON_SCRIPTED"))
+    && (editingTask?.recordingType === "DUAL" ? user.platformType === "DUAL_RECORDING" : ["SINGLE_RECORDING", "SCRIPT_RECORDING"].includes(user.platformType ?? "SCRIPT_RECORDING"))
+  );
   const assignableTasks = tasks.data.items.filter((task) => ["UNASSIGNED", "ASSIGNED"].includes(task.status));
 
   const vendorAssignment = Boolean(form.vendorId) && !isVendor;
@@ -204,7 +215,11 @@ export function TasksPage() {
               </option>
             ))}
           </Select>
-          {assignmentMode === "SINGLE" && <Select value={form.scriptId} onChange={(event) => setForm({ ...form, scriptId: event.target.value })} required disabled={!form.projectId}>
+          {assignmentMode === "SINGLE" && <Select value={form.recordingMode} onChange={(event) => setForm({ ...form, recordingMode: event.target.value, scriptId: "", participantAId: "" })}>
+            <option value="SCRIPTED">Scripted</option>
+            <option value="NON_SCRIPTED">Non-scripted</option>
+          </Select>}
+          {assignmentMode === "SINGLE" && form.recordingMode === "SCRIPTED" && <Select value={form.scriptId} onChange={(event) => setForm({ ...form, scriptId: event.target.value })} required disabled={!form.projectId}>
             <option value="">{form.projectId ? `Select ${form.recordingType.toLowerCase()} script` : "Select project first"}</option>
             {matchingScripts.map((script) => (
               <option key={script.id} value={script.id}>
@@ -216,7 +231,7 @@ export function TasksPage() {
             <option>SINGLE</option>
             <option>DUAL</option>
           </Select>
-          <Select value={form.vendorId} onChange={(event) => setForm({ ...form, vendorId: event.target.value, participantAId: "" })}>
+          <Select value={form.vendorId} onChange={(event) => setForm({ ...form, vendorId: event.target.value, participantAId: "" })} required={assignmentMode === "SINGLE" && form.recordingMode === "NON_SCRIPTED" && !isVendor}>
             <option value="">Vendor</option>
             {vendors.data.map((vendor) => (
               <option key={vendor.id} value={vendor.id}>
@@ -224,17 +239,18 @@ export function TasksPage() {
               </option>
             ))}
           </Select>
-          {!vendorAssignment && <Select value={form.participantAId} onChange={(event) => setForm({ ...form, participantAId: event.target.value })} required>
+          {!(assignmentMode === "SINGLE" && form.recordingMode === "NON_SCRIPTED") && !vendorAssignment && <Select value={form.participantAId} onChange={(event) => setForm({ ...form, participantAId: event.target.value })} required>
             <option value="">Assign to Participant A</option>
-            {recorders.map((user) => (
+            {formRecorders.map((user) => (
               <option key={user.id} value={user.id}>
                 {user.name}
               </option>
             ))}
           </Select>}
           <Button type="submit" disabled={saving}>
-            {saving ? "Assigning..." : assignmentMode === "BULK" ? "Assign Project Scripts" : "Assign Script"}
+            {saving ? "Saving..." : assignmentMode === "BULK" ? "Assign Project Scripts" : form.recordingMode === "SCRIPTED" ? "Assign Script" : "Create Non-scripted Task"}
           </Button>
+          {assignmentMode === "SINGLE" && form.recordingMode === "NON_SCRIPTED" && <p className="self-center text-sm text-muted md:col-span-3">No participant will be assigned. A recorder from this vendor can enter the task code to claim it.</p>}
           {result && <p className="self-center text-sm font-semibold text-success md:col-span-2">{result}</p>}
         </form>
       </Card>
@@ -287,7 +303,7 @@ export function TasksPage() {
               </Select>
               <Select value={editAssignment.participantAId} onChange={(event) => setEditAssignment({ ...editAssignment, participantAId: event.target.value })} required>
                 <option value="">Assign to Participant A</option>
-                {recorders.map((user) => <option key={user.id} value={user.id}>{user.name}</option>)}
+                {editRecorders.map((user) => <option key={user.id} value={user.id}>{user.name}</option>)}
               </Select>
             </div>
             <div className="flex flex-wrap gap-2">
@@ -348,7 +364,7 @@ export function TasksPage() {
                 </div>
               )
             },
-            { header: "Script", cell: (row) => row.script?.title ?? "-" },
+            { header: "Script", cell: (row) => row.script?.title ?? (row.recordingMode === "NON_SCRIPTED" ? "Non-scripted" : "-") },
             { header: "Type", cell: (row) => <Badge tone="accent">{row.recordingType}</Badge> },
             { header: "Vendor", cell: (row) => row.vendor?.companyName ?? "-" },
             { header: "Participants", cell: (row) => `${row.participantA?.name ?? "-"}${row.participantB ? ` + ${row.participantB.name}` : ""}` },
@@ -363,21 +379,27 @@ export function TasksPage() {
               sortable: false,
               headerClassName: "w-[250px]",
               cellClassName: "w-[250px]",
-              cell: (row) => (
-                <div className="flex items-center gap-2 whitespace-nowrap">
-                  <Link className="focus-ring inline-flex h-8 items-center gap-1.5 rounded-md px-2 font-semibold text-brand transition hover:bg-teal-50" to={row.recordingType === "DUAL" ? "/app/dual-sessions" : `/record/${row.id}`}>
-                    <ExternalLink size={14} /> Open
-                  </Link>
-                  {!isVendor && <Button type="button" variant="secondary" className="h-8 !px-3" disabled={!["UNASSIGNED", "ASSIGNED"].includes(row.status)} onClick={() => startEditTask(row)}>
-                    <Pencil size={14} /> Edit
-                  </Button>}
-                  {!isVendor && (
-                    <Button type="button" variant="ghost" className="h-8 !px-3 text-danger hover:bg-red-50" disabled={!["UNASSIGNED", "ASSIGNED"].includes(row.status)} onClick={() => requestDeleteTask(row)}>
-                      <Trash2 size={14} /> Delete
-                    </Button>
-                  )}
-                </div>
-              )
+              cell: (row) => {
+                const vendorId = row.vendor?.id ?? row.vendorId?.id ?? row.vendorId;
+                const openPath = vendorId
+                  ? `/app/vendor-activity/${vendorId}`
+                  : row.recordingType === "DUAL" ? "/app/dual-sessions" : `/record-task/${row.id}`;
+                return (
+                  <div className="flex items-center gap-2 whitespace-nowrap">
+                    <Link className="focus-ring inline-flex h-8 items-center gap-1.5 rounded-md px-2 font-semibold text-brand transition hover:bg-teal-50" to={openPath}>
+                      <ExternalLink size={14} /> Open
+                    </Link>
+                    {!isVendor && <Button type="button" variant="secondary" className="h-8 !px-3" disabled={!["UNASSIGNED", "ASSIGNED"].includes(row.status)} onClick={() => startEditTask(row)}>
+                      <Pencil size={14} /> Edit
+                    </Button>}
+                    {!isVendor && (
+                      <Button type="button" variant="ghost" className="h-8 !px-3 text-danger hover:bg-red-50" disabled={!["UNASSIGNED", "ASSIGNED"].includes(row.status)} onClick={() => requestDeleteTask(row)}>
+                        <Trash2 size={14} /> Delete
+                      </Button>
+                    )}
+                  </div>
+                );
+              }
             }
           ]}
         />

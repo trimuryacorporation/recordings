@@ -36,10 +36,20 @@ export async function api(path, options = {}) {
     }
     return response.json();
 }
-export async function uploadBinary(path, blob) {
-    const response = await fetch(`${API_URL}${path}`, { method: "PUT", headers: { "Content-Type": blob.type, ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}) }, body: blob, credentials: "include" });
+export async function uploadBinary(path, blob, checksum) {
+    const external = path.startsWith("http://") || path.startsWith("https://");
+    const response = await fetch(external ? path : `${API_URL}${path}`, {
+        method: "PUT",
+        headers: {
+            "Content-Type": blob.type,
+            ...(external && checksum ? { "x-amz-checksum-sha256": checksum } : {}),
+            ...(!external && accessToken ? { Authorization: `Bearer ${accessToken}` } : {})
+        },
+        body: blob,
+        credentials: external ? "omit" : "include"
+    });
     if (!response.ok) throw new Error("Recording upload failed.");
-    return response.json();
+    return external ? undefined : response.json();
 }
 export async function fetchBinary(path) {
     const external = path.startsWith("http://") || path.startsWith("https://");

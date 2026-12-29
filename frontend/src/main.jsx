@@ -25,6 +25,7 @@ import { ScriptRecordingPage } from "./pages/ScriptRecordingPage";
 import { TasksPage } from "./pages/TasksPage";
 import { UsersPage } from "./pages/UsersPage";
 import { VendorsPage } from "./pages/VendorsPage";
+import { VendorActivityPage } from "./pages/VendorActivityPage";
 import { currentUser, platformHome } from "./services/api";
 
 function Protected({ children }) {
@@ -38,6 +39,10 @@ function PlatformProtected({ platformType, children }) {
   if (!user) return <Navigate to="/login" replace />;
   const actualPlatform = user.platformType ?? "SCRIPT_RECORDING";
   return actualPlatform === platformType ? <>{children}</> : <Navigate to={platformHome(user)} replace />;
+}
+
+function AuthenticatedRecorder({ children }) {
+  return currentUser() ? <>{children}</> : <Navigate to="/login" replace />;
 }
 
 ReactDOM.createRoot(document.getElementById("root")).render(
@@ -56,6 +61,7 @@ ReactDOM.createRoot(document.getElementById("root")).render(
         <Route path="/dual-dashboard" element={<PlatformProtected platformType="DUAL_RECORDING"><RecordingDashboardPage platformType="DUAL_RECORDING" /></PlatformProtected>} />
         <Route path="/dual-assigned-work" element={<PlatformProtected platformType="DUAL_RECORDING"><RecordingDashboardPage platformType="DUAL_RECORDING" view="work" /></PlatformProtected>} />
         <Route path="/script-dashboard" element={<PlatformProtected platformType="SCRIPT_RECORDING"><ScriptRecordingPage /></PlatformProtected>} />
+        <Route path="/record-task/:taskId" element={<AuthenticatedRecorder><ScriptRecordingPage /></AuthenticatedRecorder>} />
         <Route path="/record/:taskId" element={<PlatformProtected platformType="SINGLE_RECORDING"><RecorderPage mode="single" /></PlatformProtected>} />
         <Route path="/dual-record/:taskId" element={<PlatformProtected platformType="DUAL_RECORDING"><DualSessionPage /></PlatformProtected>} />
         <Route path="/dual-session/:sessionId" element={<PlatformProtected platformType="DUAL_RECORDING"><DualSessionPage /></PlatformProtected>} />
@@ -76,6 +82,7 @@ ReactDOM.createRoot(document.getElementById("root")).render(
           <Route path="dual-sessions" element={<DualRecordingsPage />} />
           <Route path="qa" element={<QaPage />} />
           <Route path="vendors" element={<VendorsPage />} />
+          <Route path="vendor-activity/:vendorId" element={<VendorActivityPage />} />
           <Route path="users" element={<UsersPage fixedRole={currentUser()?.role === "VENDOR" ? "RECORDER" : ""} title={currentUser()?.role === "VENDOR" ? "Recorder Users" : "Users"} />} />
           <Route path="access-control" element={<AccessControlPage />} />
           <Route path="clients" element={<PlaceholderPage title="Clients" />} />

@@ -1,14 +1,20 @@
 import { ChevronDown, LogOut, Mic, Pause, Play, RotateCcw, Square, UserCircle, Upload } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useLocation, useNavigate, useParams } from "react-router-dom";
+import { TaskCodeEntry } from "../components/TaskCodeEntry";
 import { Badge, Button, Card, ErrorState } from "../components/ui/primitives";
 import { useApiResource } from "../hooks/useApiResource";
-import { api, currentUser, logout } from "../services/api";
+import { api, currentUser, logout, platformHome, uploadBinary } from "../services/api";
 
-const finishedStatuses = new Set(["QA_PENDING", "APPROVED", "REJECTED"]);
+const finishedStatuses = new Set(["QA_PENDING", "APPROVED", "REJECTED", "COMPLETED"]);
 
 export function ScriptRecordingPage() {
+  const { taskId: requestedTaskId } = useParams();
   const tasks = useApiResource("/api/tasks");
+  const [requestedTaskData, setRequestedTaskData] = useState(null);
+  const [requestedTaskLoading, setRequestedTaskLoading] = useState(Boolean(requestedTaskId));
+  const [requestedTaskError, setRequestedTaskError] = useState("");
+  const [requestedTaskReloadKey, setRequestedTaskReloadKey] = useState(0);
   const [completedIds, setCompletedIds] = useState([]);
   const [stream, setStream] = useState(null);
   const [recorder, setRecorder] = useState(null);
@@ -25,13 +31,42 @@ export function ScriptRecordingPage() {
   const profileMenu = useRef(null);
   const activeSessionId = useRef(null);
   const liveRequested = useRef(false);
+  const location = useLocation();
   const navigate = useNavigate();
   const user = currentUser();
-  const scripted = user?.recordingMode !== "NON_SCRIPTED";
-  const availableTasks = scripted ? tasks.data.filter((task) => !finishedStatuses.has(task.status) && !completedIds.includes(task.id)) : [];
-  const task = availableTasks[0];
+  const requestedTask = requestedTaskId ? requestedTaskData : null;
+  const requireTaskCode = Boolean(location.state?.recordingSubmitted);
+  const scripted = requestedTask ? requestedTask.recordingMode !== "NON_SCRIPTED" : user?.recordingMode !== "NON_SCRIPTED";
+  const recordingMode = scripted ? "SCRIPTED" : "NON_SCRIPTED";
+  const availableTasks = tasks.data.filter((task) => task.recordingType === "SINGLE" && task.recordingMode === recordingMode && !finishedStatuses.has(task.status) && !completedIds.includes(task.id));
+  const task = requestedTaskId ? requestedTask : requireTaskCode ? null : availableTasks[0];
+  const taskLoading = requestedTaskId ? requestedTaskLoading : tasks.loading;
+  const taskError = requestedTaskId ? requestedTaskError : tasks.error;
+  const recorderCanAccessTask = Boolean(task && user?.role === "RECORDER");
+  const requestedTaskCategoryMatches = task
+    && task.recordingMode === (user?.recordingMode ?? "SCRIPTED")
+    && ["SINGLE_RECORDING", "SCRIPT_RECORDING"].includes(user?.platformType ?? "SCRIPT_RECORDING");
+  const canRecordRequestedTask = !requestedTaskId || (task?.recordingType === "SINGLE" && requestedTaskCategoryMatches && recorderCanAccessTask);
   const previewUrl = useMemo(() => (blob ? URL.createObjectURL(blob) : ""), [blob]);
   const recordingActive = recorder && recorder.state !== "inactive";
+
+  useEffect(() => {
+    if (!requestedTaskId) {
+      setRequestedTaskData(null);
+      setRequestedTaskLoading(false);
+      setRequestedTaskError("");
+      return undefined;
+    }
+    let active = true;
+    setRequestedTaskData(null);
+    setRequestedTaskLoading(true);
+    setRequestedTaskError("");
+    api(`/api/tasks/${requestedTaskId}`)
+      .then((result) => { if (active) setRequestedTaskData(result); })
+      .catch((err) => { if (active) setRequestedTaskError(err instanceof Error ? err.message : "Unable to load this task."); })
+      .finally(() => { if (active) setRequestedTaskLoading(false); });
+    return () => { active = false; };
+  }, [requestedTaskId, requestedTaskReloadKey]);
 
   useEffect(() => {
     let media;
@@ -65,7 +100,7 @@ export function ScriptRecordingPage() {
   }
 
   function startRecording() {
-    if (!stream || (scripted && !task)) return;
+    if (!stream || (scripted && !task) || (requestedTaskId && !canRecordRequestedTask)) return;
     const chunks = [];
     discardCurrent.current = false;
     const nextRecorder = new MediaRecorder(stream, { mimeType: "audio/webm" });
@@ -79,7 +114,7 @@ export function ScriptRecordingPage() {
     setSeconds(0);
     setRecordingState("RECORDING");
     startTimer();
-    if (scripted) {
+    if (scripted && task?.recordingType === "DUAL") {
       liveRequested.current = true;
       startLiveSession();
     }
@@ -160,7 +195,7 @@ export function ScriptRecordingPage() {
   }
 
   async function submit() {
-    if (!blob || (scripted && !task)) return;
+    if (!blob || (scripted && !task) || (requestedTaskId && !canRecordRequestedTask)) return;
     setSubmitting(true);
     setError("");
     try {
@@ -170,28 +205,32 @@ export function ScriptRecordingPage() {
         method: "POST",
         body: JSON.stringify({ fileName: `${scripted ? task.id : `manual-${Date.now()}`}.webm`, mimeType: blob.type, size: blob.size, checksum, recordingType: "SINGLE" })
       });
+      await uploadBinary(upload.uploadUrl, blob, checksum);
       if (scripted) {
-        let sessionId = activeSessionId.current;
-        if (!sessionId) {
+        const requiresSession = task.recordingType === "DUAL";
+        let sessionId = requiresSession ? activeSessionId.current : null;
+        if (requiresSession && !sessionId) {
           const session = await api("/api/recording-sessions", { method: "POST", body: JSON.stringify({ taskId: task.id }) });
           sessionId = session.id;
         }
         await api(`/api/uploads/${upload.uploadId}/complete`, {
           method: "POST",
-          body: JSON.stringify({ taskId: task.id, sessionId, durationSeconds: seconds, kind: "audio", timestamps: { localStopEpochMs: Date.now() } })
+          body: JSON.stringify({ taskId: task.id, sessionId: sessionId ?? undefined, durationSeconds: seconds, kind: "audio", timestamps: { localStopEpochMs: Date.now() } })
         });
         setCompletedIds((ids) => [...ids, task.id]);
       } else {
         await api(`/api/uploads/${upload.uploadId}/complete`, {
           method: "POST",
-          body: JSON.stringify({ manual: true, durationSeconds: seconds, kind: "audio", timestamps: { localStopEpochMs: Date.now() } })
+          body: JSON.stringify({ manual: true, taskId: task?.id, durationSeconds: seconds, kind: "audio", timestamps: { localStopEpochMs: Date.now() } })
         });
+        if (task) setCompletedIds((ids) => [...ids, task.id]);
       }
       setRecorder(null);
       activeSessionId.current = null;
       setBlob(null);
       setSeconds(0);
       setRecordingState("READY");
+      if (task) navigate(platformHome(user), { replace: true, state: { recordingSubmitted: true } });
     } catch (err) {
       setError(err instanceof Error ? err.message : "Unable to submit this recording.");
     } finally {
@@ -209,7 +248,7 @@ export function ScriptRecordingPage() {
   return (
     <main className="h-dvh overflow-hidden bg-slate-50">
       <header className="sticky top-0 z-10 flex h-14 items-center justify-between gap-3 border-b border-line bg-white px-3 sm:h-16 sm:px-5 lg:px-8">
-        <div className="flex min-w-0 items-center gap-2"><Mic className="h-5 w-5 shrink-0 text-brand" /><div className="min-w-0"><p className="truncate text-sm font-bold text-brand">Script Recorder</p><p className="hidden truncate text-xs text-muted sm:block">TRT Tools</p></div></div>
+        <div className="flex min-w-0 items-center gap-2"><Mic className="h-5 w-5 shrink-0 text-brand" /><div className="min-w-0"><p className="truncate text-sm font-bold text-brand">{requestedTaskId ? "Single Audio Recorder" : "Script Recorder"}</p><p className="hidden truncate text-xs text-muted sm:block">TRT Tools</p></div></div>
         <div className="relative" ref={profileMenu}>
           <button className="focus-ring flex h-10 items-center gap-2 rounded-md px-1.5 hover:bg-slate-100 sm:px-2" type="button" aria-expanded={profileOpen} aria-label="Open profile menu" onClick={() => setProfileOpen((open) => !open)}>
             <span className="grid h-8 w-8 shrink-0 place-items-center rounded-full bg-teal-50 text-sm font-bold text-brand">{(user?.name ?? user?.email ?? "U").charAt(0).toUpperCase()}</span>
@@ -234,8 +273,22 @@ export function ScriptRecordingPage() {
       </header>
       <div className="mx-auto flex h-[calc(100dvh-3.5rem)] max-w-6xl flex-col gap-3 overflow-hidden p-3 sm:h-[calc(100dvh-4rem)] sm:gap-5 sm:p-5 lg:gap-6 lg:p-8">
         <div className="hidden sm:block"><p className="text-sm font-medium text-muted">Script Recording</p><h1 className="text-2xl font-bold text-ink">Recording Workstation</h1></div>
-        {(error || tasks.error) && <ErrorState message={error || tasks.error} onRetry={() => { setError(""); tasks.reload(); }} />}
-        {scripted && !tasks.loading && !task ? (
+        {!requestedTaskId && <div className="shrink-0">
+          {location.state?.recordingSubmitted && <p className="mb-2 text-sm font-semibold text-success" role="status">Recording submitted for review. Enter the next task code to continue.</p>}
+          <TaskCodeEntry compact />
+        </div>}
+        {(error || taskError) && <ErrorState message={error || taskError} onRetry={() => { setError(""); requestedTaskId ? setRequestedTaskReloadKey((key) => key + 1) : tasks.reload(); }} />}
+        {requestedTaskId && taskLoading ? (
+          <Card title="Checking task code"><p className="text-sm text-muted">Loading the task from your vendor account...</p></Card>
+        ) : requestedTaskId && !task ? (
+          <Card title="Task unavailable"><p className="text-sm text-muted">This task is not available to your recorder account.</p></Card>
+        ) : requestedTaskId && task && !canRecordRequestedTask ? (
+          <Card title="Task category mismatch">
+            <p className="text-sm text-muted">This task does not match your recording mode or platform.</p>
+          </Card>
+        ) : requireTaskCode ? (
+          <Card title="Ready for the next task"><p className="text-sm text-muted">Enter the next task code above to start another recording.</p></Card>
+        ) : scripted && !tasks.loading && !task ? (
           <Card title="All scripts completed"><p className="text-sm text-muted">No pending script is assigned to this account.</p></Card>
         ) : (
           <div className={scripted ? "grid min-h-0 flex-1 grid-rows-[auto_minmax(0,1fr)] gap-3 lg:grid-cols-[minmax(0,1fr)_360px] lg:grid-rows-1 lg:gap-6" : "flex min-h-0 flex-1 justify-center"}>
@@ -248,14 +301,15 @@ export function ScriptRecordingPage() {
               <div className="mt-4 flex items-center justify-between border-t border-line pt-3 text-sm sm:mt-6 sm:pt-4"><span className="text-muted">Remaining scripts</span><Badge tone="accent">{availableTasks.length}</Badge></div>
             </Card>}
             <Card className={`order-1 h-fit shrink-0 lg:order-2 ${scripted ? "" : "w-full max-w-md"}`} title={scripted ? "Recording controls" : "Non-script recording"} headerClassName="px-3 py-2 sm:px-5 sm:py-4" bodyClassName="p-2.5 sm:p-5">
+              {!scripted && <p className="mb-2 text-center text-xs text-muted">{task ? `${task.taskCode} | ${task.project?.name}` : "No project task assigned — recording will be saved standalone."}</p>}
               <div className="text-center"><Mic className="mx-auto h-5 w-5 text-brand sm:h-8 sm:w-8" /><p className="mt-1 text-2xl font-bold tabular-nums sm:mt-3 sm:text-4xl">{countdown ?? displayTime}</p><Badge tone={recordingState === "RECORDING" ? "danger" : countdown !== null ? "warning" : "neutral"}>{recordingState}</Badge></div>
               <div className="mt-2 grid grid-cols-3 gap-1.5 sm:mt-6 sm:gap-2">
-                <Button className="h-10 gap-1 px-1 text-xs sm:h-12 sm:gap-2 sm:px-2 sm:text-sm" type="button" variant={recordingActive || countdown !== null ? "danger" : "primary"} onClick={countdown !== null ? cancelCountdown : recordingActive ? stopRecording : beginCountdown} disabled={!recordingActive && countdown === null && (!stream || (scripted && !task))}>{recordingActive ? <Square size={14} /> : <Play size={14} />}{countdown !== null ? "Cancel" : recordingActive ? "Stop" : "Start"}</Button>
+                <Button className="h-10 gap-1 px-1 text-xs sm:h-12 sm:gap-2 sm:px-2 sm:text-sm" type="button" variant={recordingActive || countdown !== null ? "danger" : "primary"} onClick={countdown !== null ? cancelCountdown : recordingActive ? stopRecording : beginCountdown} disabled={!recordingActive && countdown === null && (!stream || (scripted && !task) || (requestedTaskId && (taskLoading || !canRecordRequestedTask)))}>{recordingActive ? <Square size={14} /> : <Play size={14} />}{countdown !== null ? "Cancel" : recordingActive ? "Stop" : "Start"}</Button>
                 <Button className="h-10 gap-1 px-1 text-xs sm:h-12 sm:gap-2 sm:px-2 sm:text-sm" type="button" variant="secondary" onClick={togglePause} disabled={countdown !== null || !recorder || recorder.state === "inactive"}><Pause size={14} />{recordingState === "PAUSED" ? "Resume" : "Pause"}</Button>
                 <Button className="h-10 gap-1 px-1 text-xs sm:h-12 sm:gap-2 sm:px-2 sm:text-sm" type="button" variant="secondary" onClick={rerecord} disabled={!blob && !recordingActive && countdown === null}><RotateCcw size={14} /><span className="hidden min-[340px]:inline">Re-record</span></Button>
               </div>
               {blob && <audio className="mt-4 w-full" controls preload="metadata" src={previewUrl} />}
-              <Button className="mt-2 h-10 w-full text-xs sm:mt-4 sm:h-12 sm:text-sm" type="button" onClick={submit} disabled={!blob || submitting}><Upload size={14} />{submitting ? "Submitting..." : scripted ? "Submit and next" : "Save recording"}</Button>
+              <Button className="mt-2 h-10 w-full text-xs sm:mt-4 sm:h-12 sm:text-sm" type="button" onClick={submit} disabled={!blob || submitting || (requestedTaskId && (taskLoading || !canRecordRequestedTask))}><Upload size={14} />{submitting ? "Submitting..." : scripted ? "Submit and next" : "Save recording"}</Button>
             </Card>
           </div>
         )}

@@ -74,7 +74,8 @@ export const ScriptVersion = mongoose.model("ScriptVersion", new Schema({ script
 export const RecordingTask = mongoose.model("RecordingTask", new Schema({
     taskCode: { type: String, required: true, unique: true },
     projectId: { type: objectId, ref: "Project", required: true },
-    scriptId: { type: objectId, ref: "Script", required: true },
+    scriptId: { type: objectId, ref: "Script" },
+    recordingMode: { type: String, enum: ["SCRIPTED", "NON_SCRIPTED"], default: "SCRIPTED" },
     recordingType: { type: String, enum: ["SINGLE", "DUAL"], required: true },
     vendorId: { type: objectId, ref: "Vendor" },
     participantAId: { type: objectId, ref: "User" },
@@ -125,7 +126,7 @@ export const MediaFile = mongoose.model("MediaFile", new Schema({
 }, schemaOptions));
 export const RecordingTrack = mongoose.model("RecordingTrack", new Schema({
     recordingId: { type: objectId, ref: "Recording" },
-    sessionId: { type: objectId, ref: "RecordingSession", required: true },
+    sessionId: { type: objectId, ref: "RecordingSession" },
     participantLabel: String,
     kind: String,
     mediaFileId: { type: objectId, ref: "MediaFile" },

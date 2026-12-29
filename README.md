@@ -36,7 +36,8 @@ User accounts can only be created by an authenticated admin or super admin from 
 - RBAC middleware for admin, vendor, QA, recorder roles.
 - Project creation with client/vendor assignment and recording type.
 - Script creation with version records.
-- Recording task assignment with single/dual participant fields.
+- Recording task assignment supports scripted and non-scripted single/dual tasks; any active recorder under the task's vendor can reuse a Single task code to submit multiple independent recordings.
+- Opening a vendor task shows its registered recorders and each recorder's submission count; authorized vendor/admin users can inspect, play, and download available recording tracks.
 - Secure invitation token generation and acceptance.
 - Dual recording sessions with participant readiness, Socket.IO state broadcasts, and backend state transition validation.
 - Single recorder browser screen using `MediaRecorder`, local preview, upload initiation, checksum metadata, and upload completion.

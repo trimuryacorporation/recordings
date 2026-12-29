@@ -1,7 +1,8 @@
 import { ChevronDown, Copy, ExternalLink, FileText, LayoutDashboard, ListChecks, LogOut, Mic, Radio, RefreshCw, Share2, UserCircle } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { Link, useLocation, useNavigate } from "react-router-dom";
 import { DataTable } from "../components/DataTable";
+import { TaskCodeEntry } from "../components/TaskCodeEntry";
 import { Badge, Button, Card, ErrorState, Select } from "../components/ui/primitives";
 import { useApiResource } from "../hooks/useApiResource";
 import { api, currentUser, logout } from "../services/api";
@@ -16,6 +17,7 @@ export function RecordingDashboardPage({ platformType, view = "dashboard" }) {
   const settings = config[platformType];
   const tasks = useApiResource(`/api/tasks${settings.query}`);
   const navigate = useNavigate();
+  const location = useLocation();
   const user = currentUser();
   const Icon = settings.icon;
   const [inviteTaskId, setInviteTaskId] = useState("");
@@ -124,6 +126,10 @@ export function RecordingDashboardPage({ platformType, view = "dashboard" }) {
           <Button className="h-10 shrink-0 px-3 sm:px-4" type="button" variant="secondary" onClick={tasks.reload} title="Refresh tasks" aria-label="Refresh tasks"><RefreshCw size={16} /><span className="hidden sm:inline">Refresh</span></Button>
         </div>
         {tasks.error && <ErrorState message={tasks.error} onRetry={tasks.reload} />}
+        {view === "dashboard" && <Card title="Open task with code" bodyClassName="p-4 sm:p-5">
+          {location.state?.recordingSubmitted && <p className="mb-3 text-sm font-semibold text-success" role="status">Recording submitted for review. Enter the next task code to continue.</p>}
+          <TaskCodeEntry />
+        </Card>}
         {view === "dashboard" && platformType === "DUAL_RECORDING" && (
           <Card title="Invite Participant B" headerClassName="px-4 py-3 sm:px-5 sm:py-4" bodyClassName="p-4 sm:p-5">
             <div className="grid gap-2.5 sm:grid-cols-[1fr_auto] sm:gap-3">
@@ -157,7 +163,7 @@ export function RecordingDashboardPage({ platformType, view = "dashboard" }) {
               { header: "Project", cell: (row) => row.project?.name ?? "-" },
               { header: "Script", cell: (row) => <div><p className="font-medium">{row.script?.title ?? "-"}</p><p className="max-w-md truncate text-xs text-muted">{row.script?.currentText ?? ""}</p></div> },
               { header: "Status", cell: (row) => <Badge tone={row.status === "APPROVED" ? "success" : "accent"}>{row.status}</Badge> },
-              { header: "Action", cell: (row) => platformType === "SINGLE_RECORDING" ? <Link className="font-semibold text-brand" to={`/record/${row.id}`}>Record</Link> : platformType === "DUAL_RECORDING" ? <Link className="font-semibold text-brand" to={`/dual-record/${row.id}`}>{row.participantA?.id === user?.id ? "Host & invite" : "Join invitation"}</Link> : <span className="text-muted">View script</span> }
+              { header: "Action", cell: (row) => platformType === "SINGLE_RECORDING" ? <Link className="font-semibold text-brand" to={`/record-task/${row.id}`}>Record</Link> : platformType === "DUAL_RECORDING" ? <Link className="font-semibold text-brand" to={`/dual-record/${row.id}`}>{row.participantA?.id === user?.id ? "Host & invite" : "Join invitation"}</Link> : <span className="text-muted">View script</span> }
             ]}
           />
         </Card>}

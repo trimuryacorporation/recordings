@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { io } from "socket.io-client";
 import { useLocation, useNavigate, useParams } from "react-router-dom";
 import { Badge, Button, Card, ErrorState } from "../components/ui/primitives";
-import { acceptGuestInvitation, api, currentUser, logout, uploadBinary } from "../services/api";
+import { acceptGuestInvitation, api, currentUser, logout, platformHome, uploadBinary } from "../services/api";
 
 const initialParticipants = [
   { label: "A", connection: "WAITING", micReady: false, cameraReady: false, networkOk: false, ready: false },
@@ -82,7 +82,7 @@ export function DualSessionPage() {
           const hash = await crypto.subtle.digest("SHA-256", await blob.arrayBuffer());
           const checksum = btoa(String.fromCharCode(...new Uint8Array(hash)));
           const upload = await api("/api/uploads/initiate", { method: "POST", body: JSON.stringify({ fileName: `${sessionId}-${role}.webm`, mimeType: blob.type, size: blob.size, checksum, recordingType: "DUAL" }) });
-          await uploadBinary(upload.uploadUrl, blob);
+          await uploadBinary(upload.uploadUrl, blob, checksum);
           await api(`/api/uploads/${upload.uploadId}/complete`, { method: "POST", body: JSON.stringify({ taskId: task?.id, sessionId, participantLabel: role, durationSeconds: secondsRef.current, kind: "audio", timestamps: { localStopEpochMs: Date.now() } }) });
           setUploadedParticipants((labels) => labels.includes(role) ? labels : [...labels, role]);
           socket.emit("session:upload-complete", { sessionId, participantLabel: role });
@@ -245,6 +245,11 @@ export function DualSessionPage() {
 
   const bothReady = participants.every((participant) => participant.ready);
   const bothUploaded = ["A", "B"].every((label) => uploadedParticipants.includes(label));
+
+  useEffect(() => {
+    if (role !== "A" || user?.role !== "RECORDER" || !task?.id || !bothUploaded) return;
+    navigate(platformHome(user), { replace: true, state: { recordingSubmitted: true } });
+  }, [bothUploaded, navigate, role, task?.id, user]);
 
   useEffect(() => {
     if (!sessionId || state !== "PROCESSING" || bothUploaded) return undefined;
