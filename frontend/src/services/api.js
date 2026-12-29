@@ -26,6 +26,22 @@ export async function api(path, options = {}) {
             setAccessToken(result.accessToken);
             response = await request(path, options);
         }
+        else {
+            localStorage.removeItem("trimurya.accessToken");
+            localStorage.removeItem("trimurya.refreshToken");
+            localStorage.removeItem("trimurya.user");
+            accessToken = "";
+            refreshToken = "";
+            window.location.replace("/login");
+        }
+    }
+    else if (response.status === 401 && path !== "/api/auth/refresh" && path !== "/api/auth/login") {
+        localStorage.removeItem("trimurya.accessToken");
+        localStorage.removeItem("trimurya.refreshToken");
+        localStorage.removeItem("trimurya.user");
+        accessToken = "";
+        refreshToken = "";
+        window.location.replace("/login");
     }
     if (!response.ok) {
         const body = await response.json().catch(() => ({}));

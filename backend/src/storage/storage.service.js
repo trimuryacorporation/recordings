@@ -29,6 +29,15 @@ export class S3StorageProvider {
         const uploadUrl = await getSignedUrl(this.client, new PutObjectCommand({ Bucket: this.bucket, Key: fileKey, ContentType: input.mimeType, ChecksumSHA256: input.checksum }), { expiresIn: 900 });
         return { fileKey, bucket: this.bucket, provider: "s3", uploadUrl };
     }
+    async uploadObject(fileKey, bucket, body, mimeType, checksum) {
+        await this.client.send(new PutObjectCommand({
+            Bucket: bucket,
+            Key: fileKey,
+            Body: body,
+            ContentType: mimeType,
+            ChecksumSHA256: checksum
+        }));
+    }
     async getSignedPlaybackUrl(fileKey, bucket = this.bucket) { return getSignedUrl(this.client, new GetObjectCommand({ Bucket: bucket, Key: fileKey }), { expiresIn: 900 }); }
     async getSignedDownloadUrl(fileKey, bucket = this.bucket, fileName) {
         const safeFileName = fileName.replace(/[^a-zA-Z0-9._-]/g, "_");

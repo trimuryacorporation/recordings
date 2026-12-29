@@ -1353,13 +1353,26 @@ platformRoutes.post("/uploads/initiate", async (req, res) => {
     const settings = await AppSetting.findOneAndUpdate({ key: "global" }, { $setOnInsert: { key: "global" } }, { new: true, upsert: true });
     const initiated = await storageProvider({ enabled: settings.r2Enabled, bucket: settings.r2Bucket, singlePrefix: settings.r2SinglePrefix, dualPrefix: settings.r2DualPrefix }).initiateUpload(req.body);
     const media = await MediaFile.create({ fileKey: initiated.fileKey, bucket: initiated.bucket, mimeType: req.body.mimeType, size: req.body.size, checksum: req.body.checksum, storageProvider: initiated.provider, uploadStatus: "INITIATED" });
-    res.status(201).json({ uploadId: media.id, ...initiated });
+    res.status(201).json({
+        uploadId: media.id,
+        ...initiated,
+        uploadUrl: initiated.provider === "s3" ? `/api/uploads/r2/${media.id}` : initiated.uploadUrl
+    });
 });
 const localUploads = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../uploads");
 platformRoutes.put("/uploads/local/:fileKey", express.raw({ type: "*/*", limit: "500mb" }), async (req, res) => {
     const media = await MediaFile.findOne({ fileKey: req.params.fileKey, storageProvider: "local" }).orFail();
     await fs.mkdir(localUploads, { recursive: true });
     await fs.writeFile(path.join(localUploads, path.basename(media.fileKey)), req.body);
+    res.json({ ok: true });
+});
+platformRoutes.put("/uploads/r2/:id", express.raw({ type: "*/*", limit: "500mb" }), async (req, res) => {
+    const media = await MediaFile.findById(req.params.id).orFail();
+    if (media.storageProvider !== "s3" || media.uploadStatus !== "INITIATED")
+        throw new HttpError(400, "This upload is not available.", "UPLOAD_INVALID");
+    const settings = await AppSetting.findOne({ key: "global" });
+    const provider = storageProvider({ enabled: settings?.r2Enabled, bucket: settings?.r2Bucket, singlePrefix: settings?.r2SinglePrefix, dualPrefix: settings?.r2DualPrefix });
+    await provider.uploadObject(media.fileKey, media.bucket, req.body, media.mimeType, media.checksum);
     res.json({ ok: true });
 });
 platformRoutes.get("/uploads/local/:fileKey", allowRoles("SUPER_ADMIN", "ADMIN", "VENDOR"), async (req, res, next) => {
